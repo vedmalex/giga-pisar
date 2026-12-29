@@ -287,11 +287,56 @@ var BRAIN_MODELS: [BrainModel] { [
                sizeText: L("1,9 ГБ", "1.9 GB"),
                minRAMGB: 8,
                icon: "qwen"),
+    BrainModel(id: Brain.customId,
+               name: L("Свой GGUF", "Local GGUF"),
+               details: L("любая локальная .gguf модель на диске — без скачивания",
+                          "any local .gguf model on disk — no download needed"),
+               file: "",
+               url: "",
+               sizeText: "",
+               minRAMGB: 4,
+               icon: "cpu"),
 ] }
 
 final class Brain: NSObject, URLSessionDownloadDelegate {
     static let shared = Brain()
+    static let customId = "custom_gguf"
     static let port: UInt16 = 8617
+
+    static let defaultCustomLocalPath: String = {
+        let dirs = [
+            "/Users/vedmalex/work/z-infer/models",
+            NSHomeDirectory() + "/.cache/z-infer/models",
+        ]
+        for dir in dirs {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            let llms = items.filter { name in
+                let l = name.lowercased()
+                guard l.hasSuffix(".gguf") else { return false }
+                for skip in ["asr", "tts", "embed", "rerank", "gigaam", "cohere", "whisper", "silero", "vad", "diar", "phoneme"] {
+                    if l.contains(skip) { return false }
+                }
+                return true
+            }.sorted()
+            if let first = llms.first {
+                return (dir as NSString).appendingPathComponent(first)
+            }
+        }
+        return ""
+    }()
+
+    var customLocalPath: String {
+        get {
+            let v = UserDefaults.standard.string(forKey: "brainCustomGgufPath") ?? ""
+            return v.isEmpty ? Self.defaultCustomLocalPath : v
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "brainCustomGgufPath") }
+    }
+
+    func setCustomLocalPath(_ path: String) {
+        customLocalPath = path
+        if chosenId == Self.customId { stopServer() }
+    }
     /// Random per launch: other programs on this Mac (or a web page) can't use our server.
     private let serverKey = UUID().uuidString + UUID().uuidString
 
@@ -370,6 +415,7 @@ final class Brain: NSObject, URLSessionDownloadDelegate {
 
     /// Файл модели: новый, а если его нет, но лежит старый — старый.
     func path(_ m: BrainModel) -> String {
+        if m.id == Self.customId { return customLocalPath }
         let fresh = Self.modelsDir + "/" + m.file
         if FileManager.default.fileExists(atPath: fresh) { return fresh }
         for old in m.legacyFiles {
@@ -389,6 +435,7 @@ final class Brain: NSObject, URLSessionDownloadDelegate {
     /// поднимет, и человек видел бы «Запускаю нейронку…» без конца).
     func downloaded(_ m: BrainModel) -> Bool {
         let size = (try? FileManager.default.attributesOfItem(atPath: path(m)))?[.size] as? Int64 ?? 0
+        if m.id == Self.customId { return !customLocalPath.isEmpty && size > 10_000_000 }
         return size > 900_000_000
     }
 
@@ -400,6 +447,7 @@ final class Brain: NSObject, URLSessionDownloadDelegate {
     /// Удалить скачанный файл — освободить место. Если модель работала,
     /// сначала гасим сервер, иначе он держит файл открытым.
     func deleteFile(_ m: BrainModel) {
+        if m.id == Self.customId { return }
         if chosenId == m.id { stopServer() }
         try? FileManager.default.removeItem(atPath: Self.modelsDir + "/" + m.file)
         for old in m.legacyFiles {

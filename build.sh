@@ -38,37 +38,35 @@ if [ ! -d "$LLAMA_DIR" ]; then
     rm vendor/llama.tgz
 fi
 
+Z_INFER_DIR="${Z_INFER_DIR:-/Users/vedmalex/work/z-infer}"
+Z_INFER_LIB="$Z_INFER_DIR/zig-out/lib/libz_infer.dylib"
+if [ ! -f "$Z_INFER_LIB" ]; then
+    echo "── собираю libz_infer.dylib в $Z_INFER_DIR"
+    (cd "$Z_INFER_DIR" && PATH="/opt/homebrew/bin:$PATH" zig build -Doptimize=ReleaseFast)
+fi
+
 APP="build/Giga Pisar.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 
-SOURCES=(main.swift swift/Ort.swift swift/Features.swift swift/Tokenizer.swift
+SOURCES=(main.swift swift/Ort.swift swift/ZInferBackend.swift swift/Features.swift swift/Tokenizer.swift
          swift/Recognizer.swift swift/Audio.swift swift/Mic.swift swift/Sound.swift swift/WavePanel.swift swift/Chips.swift swift/Brain.swift swift/SettingsWindow.swift swift/RowIcon.swift swift/SettingsView.swift swift/SettingsPages.swift swift/SetupWindow.swift swift/CloudBrain.swift swift/KeyboardScene.swift swift/Updates.swift
          swift/SelfUpdate.swift swift/BrainCheck.swift swift/WhatsNew.swift swift/UpdateWindow.swift swift/Memory.swift swift/FileHash.swift swift/Clipboard.swift swift/RecordingStart.swift swift/Dictionary.swift swift/TextCut.swift swift/WordForms.swift swift/DictionaryPage.swift swift/BrainCustomSheets.swift swift/Hesitations.swift swift/HistoryPage.swift swift/CommandSocket.swift)
 
-# универсальный бинарник: Apple Silicon + Intel в одном файле
-echo "── сборка"
-for ARCH in arm64 x86_64; do
-    swiftc -O -target $ARCH-apple-macos13.4 \
-        -import-objc-header swift/bridge.h \
-        -I "$ORT_DIR/include" -L "$ORT_DIR/lib" -lonnxruntime \
-        -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-        -o "build/Giga-$ARCH" "${SOURCES[@]}"
-done
-lipo -create build/Giga-arm64 build/Giga-x86_64 -output "$APP/Contents/MacOS/Giga"
-rm build/Giga-arm64 build/Giga-x86_64
+# Apple Silicon (arm64) бинарник
+echo "── сборка (arm64 + libz_infer)"
+swiftc -O -target arm64-apple-macos13.4 \
+    -import-objc-header swift/bridge.h \
+    -I "$ORT_DIR/include" -L "$ORT_DIR/lib" -lonnxruntime \
+    -I "$Z_INFER_DIR/include" -L "$Z_INFER_DIR/zig-out/lib" -lz_infer \
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+    -o "$APP/Contents/MacOS/Giga" "${SOURCES[@]}"
 
 # Командная строка: pisar-cli и устаревшая giga-dict. Тот же Dictionary.swift, без модели и AppKit.
-for ARCH in arm64 x86_64; do
-    swiftc -O -target $ARCH-apple-macos13.4 -parse-as-library \
-        -o "build/pisar-cli-$ARCH" swift/Dictionary.swift swift/TextCut.swift swift/CommandSocket.swift cli/DictCommand.swift cli/pisar-cli.swift
-    swiftc -O -target $ARCH-apple-macos13.4 -parse-as-library \
-        -o "build/giga-dict-$ARCH" swift/Dictionary.swift swift/TextCut.swift cli/DictCommand.swift cli/giga-dict.swift
-done
-for TOOL in pisar-cli giga-dict; do
-    lipo -create "build/$TOOL-arm64" "build/$TOOL-x86_64" -output "$APP/Contents/MacOS/$TOOL"
-    rm "build/$TOOL-arm64" "build/$TOOL-x86_64"
-done
+swiftc -O -target arm64-apple-macos13.4 -parse-as-library \
+    -o "$APP/Contents/MacOS/pisar-cli" swift/Dictionary.swift swift/TextCut.swift swift/CommandSocket.swift cli/DictCommand.swift cli/pisar-cli.swift
+swiftc -O -target arm64-apple-macos13.4 -parse-as-library \
+    -o "$APP/Contents/MacOS/giga-dict" swift/Dictionary.swift swift/TextCut.swift cli/DictCommand.swift cli/giga-dict.swift
 
 cp Info.plist "$APP/Contents/Info.plist"
 cp icon/Giga.icns "$APP/Contents/Resources/Giga.icns"
@@ -88,6 +86,10 @@ else
     echo "   actool не нашёлся (нужен Xcode) — меню соберётся без своих значков"
 fi
 cp "$ORT_LIB" "$APP/Contents/Frameworks/"
+cp "$Z_INFER_LIB" "$APP/Contents/Frameworks/libz_infer.dylib"
+install_name_tool -id @rpath/libz_infer.dylib "$APP/Contents/Frameworks/libz_infer.dylib"
+install_name_tool -change "$Z_INFER_LIB" @rpath/libz_infer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
+install_name_tool -change libz_infer.dylib @rpath/libz_infer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
 
 if [ "$WITH_MODEL" = "1" ]; then
     SRC=""
@@ -133,6 +135,7 @@ else
 fi
 echo "── подпись: $SIGN_ID ${SIGN_FLAGS[*]:-}"
 codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" "$APP/Contents/Frameworks/libonnxruntime.$ORT_VER.dylib"
+codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" "$APP/Contents/Frameworks/libz_infer.dylib"
 find "$APP/Contents/Frameworks/llama" -type f \( -name "*.dylib" -o -name "llama-server" \) \
     -exec codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" {} \;
 codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" --identifier ru.panda.giga.pisar-cli "$APP/Contents/MacOS/pisar-cli"

@@ -39,6 +39,13 @@ func findModelDir() -> String? {
 }
 
 /// The model dictation runs on now; nil when there is none on the disk.
+func hasReadySpeechModel() -> Bool {
+    if SttBackend.current != .onnxLegacy {
+        return ZInferSettings.hasReadyModel
+    }
+    return findModelDir() != nil
+}
+
 func speechModelInUse() -> SpeechModel? {
     guard let dir = findModelDir(), let name = Recognizer.modelName(in: dir) else { return nil }
     return SpeechModel.all.first { $0.name == name }
@@ -187,7 +194,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
 
     /// Модель. Грузится в фоне при запуске и заново после выгрузки;
     /// recognizer трогаем только из recognizerQueue.
-    var recognizer: Recognizer?
+    enum ActiveRecognizer {
+        case zInferCabi(ZInferCabiEngine)
+        case zInferHttp(ZInferHttpEngine)
+        case onnx(Recognizer)
+
+        func transcribe(samples: [Float], rate: Int) throws -> String {
+            switch self {
+            case .zInferCabi(let eng):
+                return try eng.transcribe(samples: samples, rate: rate, lang: ZInferSettings.language)
+            case .zInferHttp(let eng):
+                return try eng.transcribe(samples: samples, rate: rate)
+            case .onnx(let rec):
+                return try rec.transcribe(samples: samples, rate: rate)
+            }
+        }
+    }
+
+    var recognizer: ActiveRecognizer?
     let recognizerQueue = DispatchQueue(label: "ru.panda.giga.recognizer")
     private var modelUnload: DispatchWorkItem? // recognizerQueue only
     private var memoryPressure: DispatchSourceMemoryPressure?
@@ -1200,7 +1224,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         // В режиме снимков доступы подделаны — настоящую отметку по ним
         // ставить нельзя.
         if Access.demo != nil { return true }
-        if findModelDir() != nil, Access.allGranted {
+        if hasReadySpeechModel(), Access.allGranted {
             UserDefaults.standard.set(true, forKey: "setupDone")
             return false
         }
@@ -1234,7 +1258,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         s.progress = 0
         s.done = 0
         s.total = 0
-        s.ready = findModelDir() != nil
+        s.ready = hasReadySpeechModel()
         s.micGranted = Access.micGranted
         s.micDenied = micRefused
         s.axGranted = Access.axGranted
@@ -1258,9 +1282,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         }
         setupRunning = true
         setup.show(closable: closable)
-        // Модель качаем только в полном знакомстве: когда пришли из-за
-        // доступа, она давно на месте.
-        if steps.contains(.welcome), !s.ready, modelDL == nil { downloadSpeechModel() }
+        // Модель качаем только в полном знакомстве и только для legacy ONNX.
+        if SttBackend.current == .onnxLegacy, steps.contains(.welcome), !s.ready, modelDL == nil { downloadSpeechModel() }
         // Универсальный доступ система выдаёт молча: узнать о нём можно
         // только спрашивая. Микрофон заодно — его могли выдать в обход.
         setupPoll?.invalidate()
@@ -1346,18 +1369,47 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
 
     // MARK: сервер
 
+    private func openActiveRecognizer() throws -> ActiveRecognizer {
+        switch SttBackend.current {
+        case .zInferCabi:
+            if let entry = ZInferSettings.resolvedLocalModel() {
+                NSLog("Гига Писарь: загрузка z-infer C-ABI модели \(entry.path)")
+                return .zInferCabi(try ZInferCabiEngine(modelPath: entry.path))
+            }
+            // Fallback to ONNX if no local z-infer models found yet
+            if let dir = findModelDir() {
+                NSLog("Гига Писарь: z-infer модели не найдены в \(ZInferSettings.modelsDir), fallback на ONNX")
+                return .onnx(try Recognizer.open(modelDir: dir))
+            }
+            throw ZInferError.failed("Нет моделей z-infer в \(ZInferSettings.modelsDir)")
+        case .zInferHttp:
+            NSLog("Гига Писарь: z-infer HTTP \(ZInferSettings.httpUrl) model=\(ZInferSettings.httpModel)")
+            return .zInferHttp(ZInferHttpEngine(baseUrl: ZInferSettings.httpUrl,
+                                                model: ZInferSettings.httpModel,
+                                                lang: ZInferSettings.language))
+        case .onnxLegacy:
+            guard let dir = findModelDir() else {
+                throw OrtError.failed("в папке нет ONNX-модели")
+            }
+            return .onnx(try Recognizer.open(modelDir: dir))
+        }
+    }
+
     func loadModel() {
-        guard let dir = findModelDir() else {
+        if SttBackend.current == .onnxLegacy, findModelDir() == nil {
             DispatchQueue.main.async { [weak self] in self?.complainNoModel() }
             return
         }
         recognizerQueue.async { [weak self] in
+            guard let self else { return }
             do {
-                self?.recognizer = try Recognizer.open(modelDir: dir)
-                self?.scheduleModelUnload()
+                self.recognizer = try self.openActiveRecognizer()
+                self.scheduleModelUnload()
             } catch {
                 NSLog("Гига Писарь: модель не загрузилась — \(error)")
-                DispatchQueue.main.async { self?.complainNoModel() }
+                if SttBackend.current == .onnxLegacy {
+                    DispatchQueue.main.async { self.complainNoModel() }
+                }
             }
         }
     }
@@ -1365,12 +1417,52 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     /// Модель перед распознаванием: после выгрузки её в памяти нет.
     /// Отказ не поднимает окно про скачивание: файлы могут быть на месте,
     /// а человек в этот момент диктует. recognizerQueue only.
-    private func loadedRecognizer() -> Recognizer? {
-        if recognizer == nil, let dir = findModelDir() {
-            do { recognizer = try Recognizer.open(modelDir: dir) }
+    private func loadedRecognizer() -> ActiveRecognizer? {
+        if recognizer == nil {
+            do { recognizer = try openActiveRecognizer() }
             catch { NSLog("Гига Писарь: модель не загрузилась — \(error)") }
         }
         return recognizer
+    }
+
+    func useSttBackend(_ backend: SttBackend) {
+        SttBackend.current = backend
+        settingsChanged()
+        recognizerQueue.async { [weak self] in
+            self?.recognizer = nil
+            self?.loadModel()
+        }
+        Toast.shared.show(L("Движок: \(backend.title)", "Engine: \(backend.title)"))
+    }
+
+    func useZInferModel(_ modelId: String) {
+        ZInferSettings.selectedModel = modelId
+        settingsChanged()
+        recognizerQueue.async { [weak self] in
+            self?.recognizer = nil
+            self?.loadModel()
+        }
+        Toast.shared.show(L("Модель: \(ZInferSettings.displayTitle(for: modelId))",
+                            "Model: \(ZInferSettings.displayTitle(for: modelId))"))
+    }
+
+    func useZInferModelsDir(_ dir: String) {
+        ZInferSettings.modelsDir = dir
+        settingsChanged()
+        recognizerQueue.async { [weak self] in
+            self?.recognizer = nil
+            self?.loadModel()
+        }
+    }
+
+    func useZInferHttpConfig(url: String, model: String) {
+        ZInferSettings.httpUrl = url
+        ZInferSettings.httpModel = model
+        settingsChanged()
+        recognizerQueue.async { [weak self] in
+            self?.recognizer = nil
+            self?.loadModel()
+        }
     }
 
     /// Выгружать ли модель при простое и нехватке памяти. Off by default.
@@ -1475,6 +1567,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     }
 
     func downloadSpeechModel(_ model: SpeechModel = .v4, chosen: Bool = false) {
+        guard SttBackend.current == .onnxLegacy else { return }
         guard modelDL == nil else { return }
         modelInFlight = model
         modelChosenInFlight = chosen
@@ -1955,7 +2048,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     /// No speech model on disk: a take would be recorded and then lost,
     /// so recording does not start at all. Says why, or offers the download.
     private func refuseWithoutModel() -> Bool {
-        guard findModelDir() == nil else { return false }
+        guard !hasReadySpeechModel() else { return false }
+        if SttBackend.current != .onnxLegacy {
+            Toast.shared.show(L("Модель z-infer не найдена в \(ZInferSettings.modelsDir). Выберите папку в Настройках.",
+                                "No z-infer model found in \(ZInferSettings.modelsDir). Pick a folder in Settings."))
+            return true
+        }
         if modelDL != nil || modelUnpacking {
             Toast.shared.show(L("Модель распознавания ещё качается. Диктовка заработает, как только она скачается.",
                                 "The speech model is still downloading. Dictation will work as soon as it is here."))

@@ -214,35 +214,110 @@ struct DictationPage: View {
                         .labelsHidden().toggleStyle(.switch).controlSize(.mini)
                 }
                 RowDivider()
-                SettingsRow(icon: "ear", color: sys(.systemOrange),
-                            title: L("Модель распознавания", "Speech Model"),
-                            subtitle: SpeechModelText.row) {
-                    // Stays while the person is on v3: the offer window comes only once.
-                    if speechModelInUse() == .v3 {
-                        Text(L("есть новая", "new one out"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Capsule().fill(Color(nsColor: .systemOrange)))
-                    }
-                    Picker("", selection: Binding(get: { speechModelInUse()?.id ?? SpeechModel.v4.id },
-                                                  set: { id in
-                                                      guard let picked = SpeechModel.all.first(where: { $0.id == id }),
-                                                            picked != speechModelInUse() else { return }
-                                                      model.act { app.useSpeechModel(picked) }
+                SettingsRow(icon: "cpu", color: sys(.systemIndigo),
+                            title: L("Движок распознавания", "Inference Engine"),
+                            subtitle: L("z-infer (C-ABI) — встроенная библиотека; HTTP — внешний z-infer serve; ONNX — штатный GigaAM.",
+                                        "z-infer (C-ABI) runs in-process; HTTP calls z-infer serve; ONNX is legacy GigaAM.")) {
+                    Picker("", selection: Binding(get: { SttBackend.current },
+                                                  set: { picked in
+                                                      guard picked != SttBackend.current else { return }
+                                                      model.act { app.useSttBackend(picked) }
                                                   })) {
-                        ForEach(SpeechModel.all.reversed(), id: \.id) { Text($0.title).tag($0.id) }
+                        ForEach(SttBackend.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                     .labelsHidden().pickerStyle(.menu).fixedSize()
                 }
-                RowDivider()
-                SettingsRow(icon: "memorychip", color: sys(.systemGreen),
-                            title: L("Выгружать модель из памяти", "Unload the Model from Memory"),
-                            subtitle: L("Через 5 минут без диктовки или когда памяти мало. Освобождает сотни мегабайт. Следующая диктовка загрузит модель заново, и текст появится чуть позже.",
-                                        "After 5 minutes without dictation, or when memory runs low. Frees hundreds of megabytes. The next dictation loads the model again, so the text appears a little later.")) {
-                    Toggle("", isOn: Binding(get: { model.app.unloadModel },
-                                             set: { _ in model.act { app.toggleUnloadModel() } }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                if SttBackend.current == .zInferCabi {
+                    RowDivider()
+                    let localModels = ZInferSettings.availableLocalModels()
+                    let activeId = ZInferSettings.resolvedLocalModel()?.id ?? ""
+                    SettingsRow(icon: "ear", color: sys(.systemOrange),
+                                title: L("Модель распознавания", "Speech Model"),
+                                subtitle: localModels.isEmpty
+                                    ? L("STT-модели (.gguf/.bin) не найдены в выбранной папке.",
+                                        "No STT .gguf/.bin models found in the selected folder.")
+                                    : L("Локальная модель z-infer (GigaAM, Qwen3-ASR, Cohere, Whisper).",
+                                        "Local z-infer model (GigaAM, Qwen3-ASR, Cohere, Whisper).")) {
+                        if !localModels.isEmpty {
+                            Picker("", selection: Binding(get: { activeId },
+                                                          set: { id in
+                                                              guard id != activeId else { return }
+                                                              model.act { app.useZInferModel(id) }
+                                                          })) {
+                                ForEach(localModels) { Text($0.title).tag($0.id) }
+                            }
+                            .labelsHidden().pickerStyle(.menu).frame(maxWidth: 220)
+                        }
+                    }
+                    RowDivider()
+                    SettingsRow(icon: "folder", color: sys(.systemGray),
+                                title: L("Папка моделей", "Models Folder"),
+                                subtitle: ZInferSettings.modelsDir) {
+                        Button(L("Выбрать…", "Choose…")) {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.allowsMultipleSelection = false
+                            panel.directoryURL = URL(fileURLWithPath: ZInferSettings.modelsDir)
+                            if panel.runModal() == .OK, let url = panel.url {
+                                model.act { app.useZInferModelsDir(url.path) }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                } else if SttBackend.current == .zInferHttp {
+                    RowDivider()
+                    SettingsRow(icon: "network", color: sys(.systemBlue),
+                                title: L("Сервер z-infer (HTTP)", "z-infer Server (HTTP)"),
+                                subtitle: L("Адрес z-infer serve (по умолчанию http://127.0.0.1:8093) и ID модели (пусто = по умолчанию сервера).",
+                                            "z-infer serve URL (default http://127.0.0.1:8093) and model ID (empty = server default).")) {
+                        HStack(spacing: 6) {
+                            TextField("http://127.0.0.1:8093", text: Binding(
+                                get: { ZInferSettings.httpUrl },
+                                set: { url in model.act { app.useZInferHttpConfig(url: url, model: ZInferSettings.httpModel) } }
+                            ))
+                            .textFieldStyle(.roundedBorder).frame(width: 170)
+                            TextField(L("модель", "model"), text: Binding(
+                                get: { ZInferSettings.httpModel },
+                                set: { m in model.act { app.useZInferHttpConfig(url: ZInferSettings.httpUrl, model: m) } }
+                            ))
+                            .textFieldStyle(.roundedBorder).frame(width: 130)
+                        }
+                    }
+                } else {
+                    RowDivider()
+                    SettingsRow(icon: "ear", color: sys(.systemOrange),
+                                title: L("Модель распознавания", "Speech Model"),
+                                subtitle: SpeechModelText.row) {
+                        // Stays while the person is on v3: the offer window comes only once.
+                        if speechModelInUse() == .v3 {
+                            Text(L("есть новая", "new one out"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(Capsule().fill(Color(nsColor: .systemOrange)))
+                        }
+                        Picker("", selection: Binding(get: { speechModelInUse()?.id ?? SpeechModel.v4.id },
+                                                      set: { id in
+                                                          guard let picked = SpeechModel.all.first(where: { $0.id == id }),
+                                                                picked != speechModelInUse() else { return }
+                                                          model.act { app.useSpeechModel(picked) }
+                                                      })) {
+                            ForEach(SpeechModel.all.reversed(), id: \.id) { Text($0.title).tag($0.id) }
+                        }
+                        .labelsHidden().pickerStyle(.menu).fixedSize()
+                    }
+                }
+                if SttBackend.current != .zInferHttp {
+                    RowDivider()
+                    SettingsRow(icon: "memorychip", color: sys(.systemGreen),
+                                title: L("Выгружать модель из памяти", "Unload the Model from Memory"),
+                                subtitle: L("По умолчанию выключено — модель остаётся в памяти для мгновенной диктовки. Если включить, выгрузится через 5 минут простоя.",
+                                            "Off by default — model stays loaded for instant dictation. When enabled, unloads after 5 minutes idle.")) {
+                        Toggle("", isOn: Binding(get: { model.app.unloadModel },
+                                                 set: { _ in model.act { app.toggleUnloadModel() } }))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                    }
                 }
             }
         }
@@ -485,7 +560,37 @@ struct BrainPage: View {
                         .padding(16)
                 }
 
-                if let m = b.chosenModel, !b.downloaded(m) {
+                if b.chosenId == Brain.customId {
+                    let p = b.customLocalPath
+                    let ok = b.chosenModel.map { b.downloaded($0) } ?? false
+                    SettingsCard {
+                        SettingsRow(icon: ok ? "checkmark.circle.fill" : "doc.badge.plus",
+                                    color: sys(ok ? .systemGreen : .systemOrange),
+                                    title: L("Локальная модель (.gguf)", "Local Model (.gguf)"),
+                                    subtitle: p.isEmpty
+                                        ? L("Выбери любой .gguf файл на диске.", "Pick any .gguf file on disk.")
+                                        : (p as NSString).lastPathComponent) {
+                            Button(L("Выбрать…", "Choose…")) {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = true
+                                panel.canChooseDirectories = false
+                                panel.allowsMultipleSelection = false
+                                if !p.isEmpty {
+                                    panel.directoryURL = URL(fileURLWithPath: (p as NSString).deletingLastPathComponent)
+                                } else {
+                                    panel.directoryURL = URL(fileURLWithPath: ZInferSettings.modelsDir)
+                                }
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    model.act {
+                                        b.setCustomLocalPath(url.path)
+                                        app.settingsChanged()
+                                    }
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                } else if let m = b.chosenModel, !b.downloaded(m) {
                     let loading = b.downloadingId == m.id
                     SettingsCard {
                         SettingsRow(icon: "arrow.down.circle.fill", color: sys(.systemBlue),
@@ -642,6 +747,7 @@ struct BrainPicker: View {
     private static let places: [(id: String, asset: String, width: CGFloat, height: CGFloat)] = [
         ("gigachat", "brain-gigachat", 48, 48),
         ("qwen", "brain-qwen", 49, 48),
+        (Brain.customId, "cpu", 36, 36),
         (BrainServer.id, "brain-cloud", 63, 42),
     ]
 
@@ -650,10 +756,19 @@ struct BrainPicker: View {
             ForEach(Self.places, id: \.id) { place in
                 let on = place.id == chosen
                 VStack(spacing: 6) {
-                    Image(place.asset)
-                        .resizable()
-                        .frame(width: place.width, height: place.height)
-                        .frame(height: 48)
+                    if place.id == Brain.customId {
+                        Image(systemName: place.asset)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: place.width, height: place.height)
+                            .frame(height: 48)
+                            .foregroundStyle(on ? Color.accentColor : Color.secondary)
+                    } else {
+                        Image(place.asset)
+                            .resizable()
+                            .frame(width: place.width, height: place.height)
+                            .frame(height: 48)
+                    }
                     Image(systemName: on ? "largecircle.fill.circle" : "circle")
                         .font(.system(size: 14))
                         .foregroundStyle(on ? Color.accentColor : Color.secondary)
