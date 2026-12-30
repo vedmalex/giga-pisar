@@ -45,6 +45,13 @@ if [ ! -f "$Z_INFER_LIB" ]; then
     (cd "$Z_INFER_DIR" && PATH="/opt/homebrew/bin:$PATH" zig build -Doptimize=ReleaseFast)
 fi
 
+ZTB_INFERER_DIR="${ZTB_INFERER_DIR:-/Users/vedmalex/work/ztb-inferer}"
+ZTB_INFERER_LIB="$ZTB_INFERER_DIR/lib/libztb_inferer.dylib"
+if [ ! -f "$ZTB_INFERER_LIB" ]; then
+    echo "── собираю libztb_inferer.dylib в $ZTB_INFERER_DIR"
+    (cd "$ZTB_INFERER_DIR" && mkdir -p lib && BLOOD_CPU=native ~/.blood/bin/blood build --opt 3 --lto thin --emit cdylib -o lib/libztb_inferer.dylib)
+fi
+
 APP="build/Giga Pisar.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
@@ -54,11 +61,12 @@ SOURCES=(main.swift swift/Ort.swift swift/ZInferBackend.swift swift/Features.swi
          swift/SelfUpdate.swift swift/BrainCheck.swift swift/WhatsNew.swift swift/UpdateWindow.swift swift/Memory.swift swift/FileHash.swift swift/Clipboard.swift swift/RecordingStart.swift swift/Dictionary.swift swift/TextCut.swift swift/WordForms.swift swift/DictionaryPage.swift swift/BrainCustomSheets.swift swift/Hesitations.swift swift/HistoryPage.swift swift/CommandSocket.swift)
 
 # Apple Silicon (arm64) бинарник
-echo "── сборка (arm64 + libz_infer)"
+echo "── сборка (arm64 + libz_infer + libztb_inferer)"
 swiftc -O -target arm64-apple-macos13.4 \
     -import-objc-header swift/bridge.h \
     -I "$ORT_DIR/include" -L "$ORT_DIR/lib" -lonnxruntime \
     -I "$Z_INFER_DIR/include" -L "$Z_INFER_DIR/zig-out/lib" -lz_infer \
+    -I "$ZTB_INFERER_DIR/include" -L "$ZTB_INFERER_DIR/lib" -lztb_inferer \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -o "$APP/Contents/MacOS/Giga" "${SOURCES[@]}"
 
@@ -90,6 +98,11 @@ cp "$Z_INFER_LIB" "$APP/Contents/Frameworks/libz_infer.dylib"
 install_name_tool -id @rpath/libz_infer.dylib "$APP/Contents/Frameworks/libz_infer.dylib"
 install_name_tool -change "$Z_INFER_LIB" @rpath/libz_infer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
 install_name_tool -change libz_infer.dylib @rpath/libz_infer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
+cp "$ZTB_INFERER_LIB" "$APP/Contents/Frameworks/libztb_inferer.dylib"
+install_name_tool -id @rpath/libztb_inferer.dylib "$APP/Contents/Frameworks/libztb_inferer.dylib"
+install_name_tool -change "$ZTB_INFERER_LIB" @rpath/libztb_inferer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
+install_name_tool -change libztb_inferer.dylib @rpath/libztb_inferer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
+install_name_tool -change lib/libztb_inferer.dylib @rpath/libztb_inferer.dylib "$APP/Contents/MacOS/Giga" 2>/dev/null || true
 
 if [ "$WITH_MODEL" = "1" ]; then
     SRC=""
@@ -136,6 +149,7 @@ fi
 echo "── подпись: $SIGN_ID ${SIGN_FLAGS[*]:-}"
 codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" "$APP/Contents/Frameworks/libonnxruntime.$ORT_VER.dylib"
 codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" "$APP/Contents/Frameworks/libz_infer.dylib"
+codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" "$APP/Contents/Frameworks/libztb_inferer.dylib"
 find "$APP/Contents/Frameworks/llama" -type f \( -name "*.dylib" -o -name "llama-server" \) \
     -exec codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" {} \;
 codesign --force --sign "$SIGN_ID" "${SIGN_FLAGS[@]}" --identifier ru.panda.giga.pisar-cli "$APP/Contents/MacOS/pisar-cli"

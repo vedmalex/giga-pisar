@@ -93,13 +93,14 @@ enum ZInferSettings {
             let lower = name.lowercased()
             let isGguf = lower.hasSuffix(".gguf")
             let isBin = lower.hasSuffix(".bin")
-            guard isGguf || isBin else { return }
+            let isTzf = lower.hasSuffix(".tzf")
+            guard isGguf || isBin || isTzf else { return }
             // Skip non-STT models (VAD, diarization, TTS, embeddings, LLM)
-            for skip in ["silero", "vad", "diar", "tts", "embed", "rerank", "bge", "e5", "nomic", "gemma", "llama", "phoneme"] {
+            for skip in ["silero", "vad", "diar", "tts", "embed", "rerank", "bge", "e5", "nomic", "gemma", "llama", "phoneme", "voxcpm"] {
                 if lower.contains(skip) { return }
             }
-            // Keep known STT families (gigaam, qwen3-asr / asr, cohere, whisper)
-            let isStt = lower.contains("gigaam") || lower.contains("asr") || lower.contains("cohere") || lower.contains("whisper")
+            // Keep known STT families (gigaam, qwen3-asr / asr, cohere, whisper, tinyasr .tzf)
+            let isStt = isTzf || lower.contains("gigaam") || lower.contains("asr") || lower.contains("cohere") || lower.contains("whisper")
             guard isStt else { return }
             let title = displayTitle(for: name)
             found.append(ZInferModelEntry(id: name, path: fullPath, title: title))
@@ -191,14 +192,31 @@ enum ZInferError: LocalizedError {
     }
 }
 
-/// Native C-ABI wrapper around `libz_infer.dylib`.
+/// Native C-ABI wrapper around `libz_infer.dylib` (GGUF/GGML) and `libztb_inferer.dylib` (TinyASR .tzf, Blood + Metal GPU).
 final class ZInferCabiEngine {
-    private let handle: OpaquePointer
+    private let zHandle: OpaquePointer?
+    private let ztbHandle: UInt64
     let arch: String
     let modelPath: String
 
     init(modelPath: String, threads: UInt32 = 0) throws {
         self.modelPath = modelPath
+        if modelPath.lowercased().hasSuffix(".tzf") {
+            let h: UInt64 = modelPath.utf8CString.withUnsafeBufferPointer { buf in
+                let n = max(0, buf.count - 1)
+                return buf.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: n) { ptr in
+                    ztb_stt_open(ptr, n, threads)
+                }
+            }
+            guard h != 0 else {
+                throw ZInferError.failed("ztb_stt_open failed for \(modelPath)")
+            }
+            self.zHandle = nil
+            self.ztbHandle = h
+            self.arch = "tinyasr (Blood+Metal)"
+            return
+        }
+
         var errPtr: UnsafeMutablePointer<CChar>? = nil
         guard let h = modelPath.withCString({ cPath in
             z_infer_stt_open(cPath, threads, &errPtr)
@@ -208,7 +226,8 @@ final class ZInferCabiEngine {
             throw ZInferError.failed(msg)
         }
         if let e = errPtr { z_infer_string_free(e) }
-        self.handle = h
+        self.zHandle = h
+        self.ztbHandle = 0
         if let cArch = z_infer_stt_model_arch(h) {
             self.arch = String(cString: cArch)
         } else {
@@ -217,7 +236,12 @@ final class ZInferCabiEngine {
     }
 
     deinit {
-        z_infer_stt_close(handle)
+        if ztbHandle != 0 {
+            ztb_stt_close(ztbHandle)
+        }
+        if let h = zHandle {
+            z_infer_stt_close(h)
+        }
     }
 
     func transcribe(samples: [Float], rate: Int, lang: String?) throws -> String {
@@ -225,6 +249,30 @@ final class ZInferCabiEngine {
             throw ZInferError.failed("z-infer requires 16000 Hz audio, got \(rate)")
         }
         if samples.isEmpty { return "" }
+
+        if ztbHandle != 0 {
+            let langStr = (lang?.isEmpty == false) ? lang! : "ru"
+            var outBuf = [UInt8](repeating: 0, count: 65536)
+            let rc: Int32 = samples.withUnsafeBufferPointer { pcm in
+                langStr.utf8CString.withUnsafeBufferPointer { lbuf in
+                    let lLen = max(0, lbuf.count - 1)
+                    return lbuf.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: lLen) { lptr in
+                        outBuf.withUnsafeMutableBufferPointer { obuf in
+                            ztb_stt_transcribe_f32(ztbHandle, pcm.baseAddress, pcm.count, lptr, lLen, obuf.baseAddress, obuf.count)
+                        }
+                    }
+                }
+            }
+            if rc < 0 {
+                throw ZInferError.failed("ztb_stt_transcribe_f32 error \(rc)")
+            }
+            let text = String(bytes: outBuf.prefix(Int(rc)), encoding: .utf8) ?? ""
+            return ZInferSettings.cleanAsrText(text)
+        }
+
+        guard let handle = zHandle else {
+            throw ZInferError.failed("z-infer handle is nil")
+        }
         var textPtr: UnsafeMutablePointer<CChar>? = nil
         var errPtr: UnsafeMutablePointer<CChar>? = nil
         let rc: Int32 = samples.withUnsafeBufferPointer { buf in
