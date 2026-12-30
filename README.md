@@ -1,14 +1,27 @@
 # Giga Pisar (`z-infer` fork)
 
-> **Fork with [z-infer](https://github.com/vedmalex/z-infer) integration (pure-Zig inference engine, Apple Silicon `arm64`)**
+> **Fork with [z-infer](https://github.com/vedmalex/z-infer) & [ztb-inferer](https://github.com/vedmalex/ztb-inferer) integration (pure-Zig + Blood Metal GPU inference engines, Apple Silicon `arm64`)**
 >
 > Что изменено в этом форке относительно оригинала (`moznoazachem/giga-pisar`):
 > - **Встроенный C-ABI движок `z-infer` (`libz_infer.dylib`, 1.1 МБ):** распознавание речи напрямую внутри процесса через стабильный C-интерфейс (`z_infer.h`) — поддержка всех 4 STT-моделей из `z-infer` (`GigaAM v4`, `Qwen3-ASR`, `Cohere Transcribe 2.0`, `Whisper`) с автоопределением архитектуры.
-> - **Альтернативный HTTP-бэкенд (`z-infer serve`):** переключение в настройках на внешний/локальный сервер (`http://127.0.0.1:8093`, `POST /v1/audio/transcriptions`).
-> - **Выбор папки и локальных моделей в Настройках:** по умолчанию `~/.cache/z-infer/models` (без автоматического скачивания ONNX-моделей при старте).
+> - **Встроенный C-ABI движок `ztb-inferer` (`libztb_inferer.dylib`, Blood + Apple Metal GPU):** нативная поддержка **TinyASR Zipformer2 + TDT (`.tzf`)** (`tinyasr-en-ru-uk.tzf`, ~10× realtime на Metal GPU).
+> - **Альтернативный HTTP-бэкенд (`z-infer serve` / `ztb_inferer serve`):** переключение в настройках на внешний/локальный OpenAI-совместимый сервер (`http://127.0.0.1:8093`, `POST /v1/audio/transcriptions`).
+> - **Выбор папки и локальных моделей в Настройках:** по умолчанию `~/.cache/z-infer/models` (общий каталог для `z-infer` и `ztb-inferer`, без автоматического скачивания ONNX-моделей при старте).
 > - **Модель всегда в памяти по умолчанию:** автовыгрузка выключена (`unloadModel = false`) для мгновенной диктовки.
 > - **«Свой GGUF» в настройках Мозга:** возможность подключить любую локальную `.gguf`-модель с диска (без скачивания 2–6.5 ГБ).
-> - **Сборка под Apple Silicon (`arm64`):** `./build.sh` автоматически собирает/линкует `libz_infer.dylib` из `Z_INFER_DIR` (по умолчанию `../z-infer`).
+> - **Сборка под Apple Silicon (`arm64`):** `./build.sh` автоматически собирает/линкует `libz_infer.dylib` из `Z_INFER_DIR` (по умолчанию `../z-infer`) и `libztb_inferer.dylib` из `ZTB_INFERER_DIR` (по умолчанию `../ztb-inferer`).
+>
+> ### Самоподписанный сертификат `Giga Dev` (чтобы macOS не спрашивал Связку ключей после каждой пересборки)
+>
+> Без постоянного сертификата `./build.sh` подписывает приложение ad-hoc (`-`), из-за чего после каждой пересборки меняется подпись бинарника и macOS снова запрашивает доступ к Связке ключей (Keychain). Чтобы избавиться от повторных запросов:
+> 1. Откройте **Связка ключей** (`Keychain Access.app`) → слева выберите связку **«Вход» (`login`)**.
+> 2. В верхнем меню выберите **Связка ключей → Ассистент сертификации → Создать сертификат...**
+> 3. Укажите:
+>    - **Имя:** `Giga Dev`
+>    - **Тип удостоверения:** `Самоподписанный корневой`
+>    - **Тип сертификата:** `Подпись кода` (`Code Signing`)
+> 4. Нажмите **Создать → Готово**, затем дважды кликните по `Giga Dev` → раздел **Доверие** → **Подпись кода: Всегда доверять**.
+> 5. Проверьте командой `security find-identity -p codesigning -v` (должен появиться `"Giga Dev"`), пересоберите `./build.sh` и один раз нажмите **«Всегда разрешать»** в окне Связки ключей. `./build.sh` автоматически подхватит `Giga Dev` при всех последующих сборках.
 
 *[English](#english) · [Русский](#русский)*
 
